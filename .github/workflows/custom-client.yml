@@ -1,0 +1,173 @@
+name: Build custom RustDesk client
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "后端任务 ID"
+        required: true
+        type: string
+      artifact_name:
+        description: "产物 artifact 名称"
+        required: true
+        type: string
+      custom_config_b64:
+        description: "已签名的 custom.txt 内容（base64）"
+        required: true
+        type: string
+      public_key_b64:
+        description: "定制配置公钥（base64）"
+        required: true
+        type: string
+
+env:
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+
+  build-topmost-window:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  build-windows:
+    name: windows-x64-custom
+    needs: [generate-bridge, build-topmost-window]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with RustDesk custom Flutter engine
+        shell: powershell
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/* C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch Flutter dropdown filter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Patch custom client public key and write custom.txt
+        shell: bash
+        env:
+          PUBLIC_KEY_B64: ${{ inputs.public_key_b64 }}
+          CUSTOM_CONFIG_B64: ${{ inputs.custom_config_b64 }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re
+          public_key = os.environ["PUBLIC_KEY_B64"].strip()
+          custom = os.environ["CUSTOM_CONFIG_B64"].strip()
+          path = pathlib.Path("src/common.rs")
+          text = path.read_text(encoding="utf-8")
+          patched, count = re.subn(
+              r'(const KEY: &str = ")[^"]+(")',
+              lambda m: m.group(1) + public_key + m.group(2),
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("failed to patch custom client public key")
+          path.write_text(patched, encoding="utf-8")
+          pathlib.Path("custom.txt").write_text(custom, encoding="ascii")
+          print("custom client key patched")
+          PY
+
+      - name: Build RustDesk
+        shell: powershell
+        run: |
+          python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv .\flutter\build\windows\x64\runner\Release .\rustdesk
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip SHA-256 mismatch' }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -Force
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -Force
+          mv -Force .\usbmmidd_v2 .\rustdesk
+
+      - name: Find Runner.res
+        shell: bash
+        continue-on-error: true
+        run: |
+          runner_res=$(find . -name "Runner.res")
+          if [ "$runner_res" != "" ]; then
+            cp "$runner_res" ./libs/portable/Runner.res
+          fi
+
+      - name: Download topmost window artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: topmostwindow-artifacts-x64
+          path: ./rustdesk
+
+      - name: Install custom config and package
+        shell: powershell
+        run: |
+          Copy-Item -Force .\custom.txt .\rustdesk\custom.txt
+          $zip = "${{ inputs.artifact_name }}.zip"
+          Compress-Archive -Path .\rustdesk\* -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Upload custom client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.artifact_name }}.zip
+          if-no-files-found: error

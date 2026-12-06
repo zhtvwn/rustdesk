@@ -61,8 +61,11 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      # Pin the same action revision as rustdesk/rustdesk: newer v2 releases install
+      # Flutter one directory deeper (.../stable-x64/flutter), which breaks the
+      # engine cache path used by the official build.
       - name: Install Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -73,10 +76,15 @@ jobs:
         run: |
           flutter doctor -v
           flutter precache --windows
+          $flutterRoot = (Split-Path -Parent (Get-Command flutter).Source) | Split-Path -Parent
+          $engineDir = Join-Path $flutterRoot 'bin/cache/artifacts/engine/windows-x64-release'
+          Write-Host "Flutter root: $flutterRoot"
+          Write-Host "Engine dir: $engineDir"
+          if (-not (Test-Path $engineDir)) { New-Item -ItemType Directory -Force -Path $engineDir | Out-Null }
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/* C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          Copy-Item -Force -Recurse (Join-Path (Get-Location) 'windows-x64-release/*') $engineDir
 
       - name: Patch Flutter dropdown filter
         shell: bash

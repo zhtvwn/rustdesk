@@ -111,6 +111,10 @@ jobs:
 
       - name: Install vcpkg dependencies
         shell: bash
+        env:
+          # 关键：host 依赖（含 ffmpeg 头文件）必须与目标 triplet 一致，
+          # 否则 hwcodec 编译时找不到 libavcodec/avcodec.h 等头文件
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
         run: |
           $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
 
